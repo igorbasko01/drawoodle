@@ -52,6 +52,8 @@ interface RoomRow {
   tv_seen_at: number | null;
   created_at: number;
   updated_at: number;
+  /** Goes up whenever anything a screen shows changes (kept up to date by triggers). */
+  version: number;
 }
 
 interface MemberRow {
@@ -78,6 +80,10 @@ interface GameRow {
   ends_at: number;
   started_at: number;
   finished_at: number | null;
+  /** The scores of the drawings revealed so far (JSON array by seat); null before the first. */
+  scores: string | null;
+  /** The players' names when the game started (JSON array by seat). */
+  names: string | null;
 }
 
 interface DrawingRow {
@@ -114,7 +120,7 @@ const CORS = {
   'access-control-allow-methods': 'GET, POST, OPTIONS',
   'access-control-allow-headers': 'authorization, content-type',
   'access-control-max-age': '86400',
-  'access-control-expose-headers': 'x-db-trips, x-db-writes',
+  'access-control-expose-headers': 'x-db-trips, x-db-writes, x-db-rows-read',
 };
 
 const json = (data: unknown, status = 200, cache = 'no-store') =>
@@ -198,24 +204,37 @@ const roomIdSql = (ref: RoomRef, now: number): Sql =>
         };
 
 /** Reads everything about a room and its game; appended to every batch so a write and its result are one round trip. */
-const readStatements = (env: Env, R: Sql) => {
-  const G = `(SELECT game_id FROM rooms WHERE id = ${R.sql})`;
+/**
+ * Reads what's needed to show or play a room, and no more: D1 counts every row read. The
+ * game's drawings for this round only (every round once it's over, for the gallery), and the
+ * fake titles and votes of the drawing being shown only. Scores of earlier drawings are kept
+ * in the game's row, and the names of players who left in `games.names`.
+ */
+const readStatements = (env: Env, R: Sql, gameId?: string | null) => {
   const p = R.params;
+  // The game's id: given when the caller already knows it (every lookup is rows read), else looked up.
+  const G = gameId === undefined ? { sql: `(SELECT game_id FROM rooms WHERE id = ${R.sql})`, params: p } : { sql: '?', params: [gameId] };
+  const g = G.params;
+  const round = `(SELECT round FROM games WHERE id = ${G.sql})`;
+  // The artist of the drawing being shown: drawings are shown in the order of their random ids.
+  const artist = `(SELECT seat FROM drawings WHERE game_id = ${G.sql} AND round = ${round} ORDER BY id LIMIT 1 OFFSET (SELECT step FROM games WHERE id = ${G.sql}))`;
+  const artistParams = [...g, ...g, ...g];
   return [
     env.DB.prepare(`SELECT * FROM rooms WHERE id = ${R.sql}`).bind(...p),
-    // The members, then (without joined_at) the game's players who have left the room: their names are still shown.
     env.DB.prepare(
-      `SELECT m.player_id, p.nickname, m.joined_at, m.last_seen FROM room_members m JOIN players p ON p.id = m.player_id WHERE m.room_id = ${R.sql}
-       UNION ALL
-       SELECT p.id, p.nickname, NULL, NULL FROM players p
-       WHERE p.id IN (SELECT value FROM json_each((SELECT seats FROM games WHERE id = ${G})))
-         AND p.id NOT IN (SELECT player_id FROM room_members WHERE room_id = ${R.sql})`,
-    ).bind(...p, ...p, ...p),
-    env.DB.prepare(`SELECT * FROM games WHERE id = ${G}`).bind(...p),
-    // Drawings are shown in the order of their random ids. Their strokes are fetched separately, once, and cached.
-    env.DB.prepare(`SELECT id, round, seat FROM drawings WHERE game_id = ${G} ORDER BY round, id`).bind(...p),
-    env.DB.prepare(`SELECT round, artist, seat, text FROM fibs WHERE game_id = ${G}`).bind(...p),
-    env.DB.prepare(`SELECT round, artist, seat, choice FROM votes WHERE game_id = ${G}`).bind(...p),
+      `SELECT m.player_id, p.nickname, m.joined_at, m.last_seen FROM room_members m JOIN players p ON p.id = m.player_id WHERE m.room_id = ${R.sql}`,
+    ).bind(...p),
+    env.DB.prepare(`SELECT * FROM games WHERE id = ${G.sql}`).bind(...g),
+    // Their strokes are fetched separately, once per drawing, and cached.
+    env.DB.prepare(
+      `SELECT id, round, seat FROM drawings WHERE game_id = ${G.sql} AND (round = ${round} OR (SELECT status FROM games WHERE id = ${G.sql}) != 'playing') ORDER BY round, id`,
+    ).bind(...g, ...g, ...g),
+    env.DB.prepare(`SELECT round, artist, seat, text FROM fibs WHERE game_id = ${G.sql} AND round = ${round} AND artist = ${artist}`).bind(...g, ...g, ...artistParams),
+    env.DB.prepare(`SELECT round, artist, seat, choice FROM votes WHERE game_id = ${G.sql} AND round = ${round} AND artist = ${artist}`).bind(
+      ...g,
+      ...g,
+      ...artistParams,
+    ),
   ];
 };
 
@@ -237,18 +256,37 @@ const parseReads = (res: D1Result[], at: number, me: PlayerRow | null, missing: 
   const rows = <T>(i: number) => (res[at + i].results ?? []) as T[];
   const room = rows<RoomRow>(0)[0];
   if (!room) throw new HttpError(404, missing);
-  const people = rows<Omit<MemberRow, 'joined_at' | 'last_seen'> & { joined_at: number | null; last_seen: number | null }>(1);
+  const members = rows<MemberRow>(1).sort((a, b) => a.joined_at - b.joined_at);
+  const game = rows<GameRow>(2)[0] ?? null;
+  const names = game?.names ? (JSON.parse(game.names) as string[]) : [];
   return {
     me,
     room,
-    members: people.filter((m): m is MemberRow => m.joined_at !== null).sort((a, b) => a.joined_at - b.joined_at),
-    game: rows<GameRow>(2)[0] ?? null,
+    members,
+    game,
     drawings: rows<DrawingRow>(3),
     fibs: rows<FibRow>(4),
     votes: rows<VoteRow>(5),
-    seatPlayers: people.map((m) => ({ id: m.player_id, nickname: m.nickname })),
+    seatPlayers: game ? (JSON.parse(game.seats) as string[]).map((id, i) => ({ id, nickname: names[i] ?? 'Player' })) : [],
   };
 };
+
+/** Records that a player (by token) or the TV is still there; at most every few seconds, so most polls write nothing. */
+const seenStatements = (env: Env, R: Sql, now: number, who: { tokenHash?: string; tv?: boolean }) => [
+  ...(who.tokenHash
+    ? [
+        env.DB.prepare(`UPDATE room_members SET last_seen = ? WHERE room_id = ${R.sql} AND player_id = ${ME} AND last_seen < ?`).bind(
+          now,
+          ...R.params,
+          who.tokenHash,
+          now - SEEN_EVERY_MS,
+        ),
+      ]
+    : []),
+  ...(who.tv
+    ? [env.DB.prepare(`UPDATE rooms SET tv_seen_at = ? WHERE id = ${R.sql} AND (tv_seen_at IS NULL OR tv_seen_at < ?)`).bind(now, ...R.params, now - SEEN_EVERY_MS)]
+    : []),
+];
 
 /**
  * One round trip for any request about a room: a single batch (a transaction) that
@@ -262,7 +300,15 @@ const parseReads = (res: D1Result[], at: number, me: PlayerRow | null, missing: 
 const run = async (
   env: Env,
   ref: RoomRef,
-  opts: { tokenHash?: string; writes?: (R: Sql, now: number) => D1PreparedStatement[]; seen?: boolean; tv?: boolean; missing?: string } = {},
+  opts: {
+    tokenHash?: string;
+    writes?: (R: Sql, now: number) => D1PreparedStatement[];
+    seen?: boolean;
+    tv?: boolean;
+    missing?: string;
+    /** The room's game, when the caller already knows it and the writes don't change it. */
+    gameId?: string | null;
+  } = {},
 ) => {
   const now = Date.now();
   const R = roomIdSql(ref, now);
@@ -270,14 +316,9 @@ const run = async (
   const stmts: D1PreparedStatement[] = [];
   if (t) stmts.push(env.DB.prepare('SELECT id, nickname FROM players WHERE token_hash = ?').bind(t));
   stmts.push(...(opts.writes?.(R, now) ?? []));
-  if (t && opts.seen)
-    stmts.push(
-      env.DB.prepare(`UPDATE room_members SET last_seen = ? WHERE room_id = ${R.sql} AND player_id = ${ME} AND last_seen < ?`).bind(now, ...R.params, t, now - SEEN_EVERY_MS),
-    );
-  if (opts.tv)
-    stmts.push(env.DB.prepare(`UPDATE rooms SET tv_seen_at = ? WHERE id = ${R.sql} AND (tv_seen_at IS NULL OR tv_seen_at < ?)`).bind(now, ...R.params, now - SEEN_EVERY_MS));
+  stmts.push(...seenStatements(env, R, now, { tokenHash: opts.seen ? t : undefined, tv: opts.tv }));
   const first = stmts.length;
-  stmts.push(...readStatements(env, R));
+  stmts.push(...readStatements(env, R, opts.gameId));
   const res = await env.DB.batch(stmts);
   const me = t ? (((res[0].results ?? [])[0] as PlayerRow | undefined) ?? null) : null;
   if (t && !me) throw new HttpError(401, 'Unknown token');
@@ -291,9 +332,9 @@ const runAsMember = async (env: Env, ref: RoomRef, tokenHash: string, opts: Para
   return st as RoomState & { me: PlayerRow };
 };
 
-/** Runs writes and reads the room back, in one batch (a transaction, one round trip). */
+/** Runs writes and reads the room back, in one batch (a transaction, one round trip). A move never changes which game the room plays. */
 const commit = async (env: Env, st: RoomState, writes: D1PreparedStatement[]) => {
-  const res = await env.DB.batch([...writes, ...readStatements(env, { sql: '?', params: [st.room.id] })]);
+  const res = await env.DB.batch([...writes, ...readStatements(env, { sql: '?', params: [st.room.id] }, st.game?.id ?? null)]);
   return parseReads(res, writes.length, st.me, 'Room not found');
 };
 
@@ -332,24 +373,17 @@ const derive = (st: RoomState) => {
   const needed = presentSeats.filter((s) => g.phase === 'draw' || s !== artist);
   const complete = (g.phase === 'draw' || g.phase === 'fib' || g.phase === 'vote') && needed.every(done);
 
-  // Scores count only drawings whose reveal has begun, so votes coming in don't give anything away.
-  const scores = seats.map(() => 0);
-  const byRound = new Map<number, DrawingRow[]>();
-  for (const d of st.drawings) byRound.set(d.round, [...(byRound.get(d.round) ?? []), d]);
-  const revealed = (d: DrawingRow) => {
-    const k = byRound.get(d.round)!.indexOf(d);
-    return g.phase === 'over' || d.round < g.round || (d.round === g.round && (k < g.step || (k === g.step && g.phase === 'reveal')));
-  };
+  // The scores of earlier drawings are kept in the game's row; the drawing being revealed adds
+  // its points from the start of its reveal (votes coming in before then give nothing away).
+  const kept = g.scores ? (JSON.parse(g.scores) as number[]) : [];
+  const scores = seats.map((_, s) => kept[s] ?? 0);
   const scoreOf = (d: DrawingRow) =>
     scoreDrawing(
       optionsOf(d),
       votesOf(st, d.round, d.seat).map((v) => ({ seat: v.seat, key: v.choice })),
       d.seat,
     );
-  for (const d of st.drawings) {
-    if (!revealed(d)) continue;
-    for (const [seat, n] of Object.entries(scoreOf(d).points)) scores[Number(seat)] += n;
-  }
+  if (g.phase === 'reveal' && current) for (const [seat, n] of Object.entries(scoreOf(current).points)) scores[Number(seat)] += n;
   return { g, seats, prompts, presentSeats, roundDrawings, current, options, artist, done, needed, complete, scores, scoreOf };
 };
 
@@ -370,11 +404,26 @@ const nextOf = (play: Play, now: number, drawings = play.roundDrawings.length) =
 const advanceStatements = (env: Env, play: Play, to: Next, now: number, cond?: Sql) => {
   const g = play.g;
   const over = to.phase === 'over';
+  // When a reveal ends, its drawing's points join the kept scores.
+  const keep = g.phase === 'reveal';
   const stmts = [
     env.DB.prepare(
-      `UPDATE games SET round = ?, phase = ?, step = ?, phase_at = ?, ends_at = ?${over ? ", status = 'over', finished_at = ?" : ''}
+      `UPDATE games SET round = ?, phase = ?, step = ?, phase_at = ?, ends_at = ?${over ? ", status = 'over', finished_at = ?" : ''}${keep ? ', scores = ?' : ''}
        WHERE id = ? AND status = 'playing' AND round = ? AND phase = ? AND step = ?${cond ? ` AND ${cond.sql}` : ''}`,
-    ).bind(to.round, to.phase, to.step, now, to.endsAt, ...(over ? [now] : []), g.id, g.round, g.phase, g.step, ...(cond?.params ?? [])),
+    ).bind(
+      to.round,
+      to.phase,
+      to.step,
+      now,
+      to.endsAt,
+      ...(over ? [now] : []),
+      ...(keep ? [JSON.stringify(play.scores)] : []),
+      g.id,
+      g.round,
+      g.phase,
+      g.step,
+      ...(cond?.params ?? []),
+    ),
     env.DB.prepare('UPDATE rooms SET updated_at = ? WHERE id = ?').bind(now, g.room_id),
   ];
   if (over)
@@ -497,6 +546,7 @@ const buildView = (st: RoomState, you: string | null): RoomView => {
     waiting,
     tv: !!r.tv_seen_at && r.tv_seen_at > now - ONLINE_MS,
     settings: { rounds: r.rounds, pack: r.pack, pace: r.pace },
+    version: r.version,
     game: play ? gameView(st, play, you ? play.seats.indexOf(you) : -1) : null,
     now,
   };
@@ -506,14 +556,64 @@ const requireMember = (st: RoomState, playerId: string) => {
   if (!st.members.some((m) => m.player_id === playerId)) throw new HttpError(403, 'You are not in this room');
 };
 
-/** A poll of the room: one round trip (two when it moves the game on). */
-const getRoom = async (req: Request, env: Env, id: string) => {
-  const st = await runAsMember(env, { id }, await tokenHashOf(req), { seen: true });
+/**
+ * Polls ask "anything new since version N?". Most of the time nothing is: the answer is
+ * read from the room's row (and its game's, to see whether a timer ran out), and says
+ * "unchanged". Only a new version, or a phase whose time is up (the full read moves the game
+ * on), reads the whole room. Returns whether the screen is up to date.
+ */
+const check = async (env: Env, ref: RoomRef, version: number | null, who: { tokenHash?: string; tv?: boolean }) => {
+  const now = Date.now();
+  const R = roomIdSql(ref, now);
+  const res = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT r.id, r.game_id, r.version, g.status AS game_status, g.phase, g.ends_at, g.done FROM rooms r LEFT JOIN games g ON g.id = r.game_id WHERE r.id = ${R.sql}`,
+    ).bind(...R.params),
+    ...seenStatements(env, R, now, who),
+  ]);
+  const row = (res[0].results ?? [])[0] as
+    | { id: string; game_id: string | null; version: number; game_status: string | null; phase: Phase | null; ends_at: number | null; done: string | null }
+    | undefined;
+  if (!row) return { found: false, current: false, done: [] as number[] } as const;
+  const due = row.game_status === 'playing' && row.phase !== 'over' && now >= (row.ends_at ?? 0) + (row.phase === 'reveal' ? 0 : GRACE_MS);
+  const done = row.game_status === 'playing' && row.done ? (JSON.parse(row.done) as number[]) : [];
+  return { found: true, current: version !== null && row.version === version && !due, id: row.id, gameId: row.game_id, done } as const;
+};
+
+/** Nothing changed since `version`, except perhaps who's done in this phase (the ✓ marks). */
+const unchanged = (version: number, done: number[]) => json({ unchanged: true, version, done, now: Date.now() });
+
+/**
+ * A poll of the room. With the version the screen has, usually one round trip reading a few
+ * rows: "unchanged". When something changed, a second round trip reads the room, with the
+ * room's and game's ids already known.
+ */
+const getRoom = async (req: Request, env: Env, id: string, version: number | null) => {
+  const tokenHash = await tokenHashOf(req);
+  if (version === null) {
+    const st = await runAsMember(env, { id }, tokenHash, { seen: true });
+    return json(buildView(await settle(env, st), st.me.id));
+  }
+  const c = await check(env, { id }, version, { tokenHash });
+  if (c.current) return unchanged(version, c.done);
+  if (!c.found) throw new HttpError(404, 'Room not found');
+  const st = await runAsMember(env, { id }, tokenHash, { gameId: c.gameId });
   return json(buildView(await settle(env, st), st.me.id));
 };
 
-/** A TV screen: shows the room by its code, without an account and without being a player. It moves the game on too. */
-const tvView = async (env: Env, code: string) => json(buildView(await settle(env, await run(env, { code }, { tv: true })), null));
+/**
+ * A TV screen: shows the room by its code, without an account and without being a player. It
+ * moves the game on too. Once it knows the room's id it sends that as well, which saves looking
+ * the code up.
+ */
+const tvView = async (env: Env, code: string, version: number | null, roomId: string | null) => {
+  const ref: RoomRef = roomId ? { sql: '(SELECT id FROM rooms WHERE id = ? AND code = ?)', params: [roomId, code] } : { code };
+  if (version === null) return json(buildView(await settle(env, await run(env, ref, { tv: true })), null));
+  const c = await check(env, ref, version, { tv: true });
+  if (c.current) return unchanged(version, c.done);
+  if (!c.found) throw new HttpError(404, 'No room with that code');
+  return json(buildView(await settle(env, await run(env, { id: c.id }, { gameId: c.gameId })), null));
+};
 
 // ------------------------------------------------------------------ rooms
 // Every request here is one round trip: the rules are conditions in the SQL, and the
@@ -627,8 +727,9 @@ const startGame = async (req: Request, env: Env, id: string) => {
     writes: (_R, now) => [
       // The game first, so a room never points at a game that isn't there.
       env.DB.prepare(
-        `INSERT INTO games (id, room_id, seed, seats, prompts, pack, pace, rounds, status, round, phase, step, phase_at, ends_at, started_at)
+        `INSERT INTO games (id, room_id, seed, seats, names, prompts, pack, pace, rounds, status, round, phase, step, phase_at, ends_at, started_at)
          SELECT ?, r.id, ?, (SELECT json_group_array(player_id) FROM (SELECT player_id FROM room_members WHERE room_id = r.id ORDER BY joined_at)),
+           (SELECT json_group_array(nickname) FROM (SELECT p.nickname FROM room_members m JOIN players p ON p.id = m.player_id WHERE m.room_id = r.id ORDER BY m.joined_at)),
            CASE r.pack WHEN 'he' THEN ? ELSE ? END, r.pack, r.pace, r.rounds, 'playing', 0, 'draw', 0, ?,
            ? + CASE r.pace WHEN 'relaxed' THEN ? ELSE ? END, ?
          FROM rooms r WHERE r.id = ? AND r.host_id = ${ME} AND r.status != 'playing'
@@ -850,13 +951,17 @@ const route = async (req: Request, env: Env): Promise<Response> => {
   if (path === '/api/health') return json({ ok: true });
   if (path === '/api/players' && method === 'POST') return createPlayer(req, env);
   const tv = path.match(/^\/api\/tv\/([A-Za-z]{4})$/);
-  if (tv && method === 'GET') return tvView(env, tv[1]);
+  const version = url.searchParams.has('v') ? Number(url.searchParams.get('v')) : null;
+  if (tv && method === 'GET') {
+    const roomId = url.searchParams.get('room');
+    return tvView(env, tv[1].toUpperCase(), version, roomId && /^[0-9a-f]{16}$/.test(roomId) ? roomId : null);
+  }
   const drawing = path.match(/^\/api\/drawings\/([0-9a-f]{16})$/);
   if (drawing && method === 'GET') return getDrawing(env, drawing[1]);
 
   // Every call identifies the player inside its first batch: no extra round trip.
   const fast = path.match(/^\/api\/rooms\/([0-9a-f]{16})(?:\/(draw|fib|vote|next))?$/);
-  if (fast && !fast[2] && method === 'GET') return getRoom(req, env, fast[1]);
+  if (fast && !fast[2] && method === 'GET') return getRoom(req, env, fast[1], version);
   if (fast && fast[2] && method === 'POST') {
     switch (fast[2]) {
       case 'draw':
@@ -902,8 +1007,10 @@ const route = async (req: Request, env: Env): Promise<Response> => {
  * seen to write nothing.
  */
 const countingDb = (db: D1Database) => {
-  const counter = { trips: 0, writes: 0 };
+  const counter = { trips: 0, writes: 0, rowsRead: 0 };
   const changed = (r: unknown) => (counter.writes += Number((r as D1Result | null)?.meta?.changes ?? 0));
+  /** Rows read are what D1's free tier counts (5 million a day), so every response reports them. */
+  const read = (r: unknown) => (counter.rowsRead += Number((r as D1Result | null)?.meta?.rows_read ?? 0));
   const real = new WeakMap<object, D1PreparedStatement>();
   /** Whether each statement writes: a SELECT's result can still carry a stale `changes`. */
   const writes = new WeakMap<object, boolean>();
@@ -916,6 +1023,7 @@ const countingDb = (db: D1Database) => {
             counter.trips++;
             const r = await (target[key] as (...a: unknown[]) => Promise<unknown>).apply(target, args);
             if (key === 'run' && isWrite) changed(r);
+            if (key === 'run' || key === 'all') read(r);
             return r;
           };
         const value = Reflect.get(target, key, target);
@@ -931,7 +1039,10 @@ const countingDb = (db: D1Database) => {
     batch: async (statements: D1PreparedStatement[]) => {
       counter.trips++;
       const results = await db.batch(statements.map((x) => real.get(x) ?? x));
-      results.forEach((r, i) => writes.get(statements[i]) && changed(r));
+      results.forEach((r, i) => {
+        read(r);
+        if (writes.get(statements[i])) changed(r);
+      });
       return results;
     },
     exec: (query: string) => {
@@ -957,6 +1068,7 @@ export default {
     }
     res.headers.set('x-db-trips', String(counter.trips));
     res.headers.set('x-db-writes', String(counter.writes));
+    res.headers.set('x-db-rows-read', String(counter.rowsRead));
     return res;
   },
 } satisfies ExportedHandler<Env>;

@@ -94,8 +94,19 @@ export interface RoomView {
   /** A TV screen is showing this room. */
   tv: boolean;
   settings: RoomSettings;
+  /** Goes up whenever anything shown here changes: polls send it back to ask "anything new?". */
+  version: number;
   game: GameView | null;
   /** The server's clock, to compare with the times above. */
+  now: number;
+}
+
+/** A poll's answer when nothing changed since the version it sent. */
+export interface Unchanged {
+  unchanged: true;
+  version: number;
+  /** Seats that have done what the current phase asks: the ✓ marks, which change without a new version. */
+  done: number[];
   now: number;
 }
 

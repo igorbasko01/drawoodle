@@ -7,6 +7,20 @@ export const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', 
 export const SEAT_COLORS = ['#ff5d8f', '#3ec7ff', '#ffd23f', '#5ee08a', '#b78cff', '#ff8a3d', '#2ee6d6', '#f2f2f2'];
 export const seatColor = (seat: number) => SEAT_COLORS[((seat % SEAT_COLORS.length) + SEAT_COLORS.length) % SEAT_COLORS.length];
 
+/**
+ * Polls ask only "anything new?" (sending the version they have), and get the whole room only
+ * when something changed. Once in a while they get it anyway, to see who's online.
+ */
+export const FULL_EVERY_MS = 30_000;
+
+/** The room with the ✓ marks from an "unchanged" poll (the artist counts as done while the others write and vote). */
+export const withDone = (room: RoomView, done: number[]): RoomView => {
+  const g = room.game;
+  if (!g || room.status !== 'playing' || (g.phase !== 'draw' && g.phase !== 'fib' && g.phase !== 'vote')) return room;
+  const members = room.members.map((m) => ({ ...m, done: m.artist || done.includes(m.seat) }));
+  return members.some((m, i) => m.done !== room.members[i].done) ? { ...room, members } : room;
+};
+
 /** How often a screen in the background (phone locked, another tab) polls: it can't be watched, so there's no hurry. */
 export const HIDDEN_POLL_MS = 5000;
 

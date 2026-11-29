@@ -4,7 +4,7 @@ import { Director } from './director';
 import { Sound } from './sound';
 import type { GameView, RoomView } from '../online/types';
 import { galleryHtml } from './app';
-import { clockHtml, countdownHtml, esc, fixed, lobbySlotsHtml, memberHtml, nameHtml, nextPlayers, patch, pollPause, qrSvg, ranking, scoreboardHtml, settingsLine, textHtml, tickClocks, winnerHtml } from './parts';
+import { clockHtml, countdownHtml, esc, FULL_EVERY_MS, withDone, fixed, lobbySlotsHtml, memberHtml, nameHtml, nextPlayers, patch, pollPause, qrSvg, ranking, scoreboardHtml, settingsLine, textHtml, tickClocks, winnerHtml } from './parts';
 import { fillPictures, pictureHtml, showPicture, watchPictures } from './picture';
 import { revealHtml, revealStage, scoresSoFar } from './reveal';
 
@@ -127,16 +127,28 @@ export class TvApp {
     this.root.innerHTML = `<div class="tv-loading">Connecting to room ${fixed(code)}…</div>`;
     let first = true;
     let failures = 0;
+    let fullAt = 0;
     this.tickTimer = window.setInterval(() => this.tick(), 250);
     while (generation === this.generation) {
       try {
-        const room = await api.tv(code);
+        // Ask only "anything new?" (by the version we have), except once in a while.
+        const version = this.room && Date.now() - fullAt < FULL_EVERY_MS ? this.room.version : undefined;
+        const room = await api.tv(code, version, this.room?.id);
         if (generation !== this.generation) return;
-        if (first) this.remember(code);
-        first = false;
         failures = 0;
-        if (room.status === 'closed') return this.entry(`Room ${code} was closed.`);
-        this.apply(room);
+        if ('unchanged' in room) {
+          this.clockOffset = room.now - Date.now();
+          if (this.room) {
+            const marked = withDone(this.room, room.done);
+            if (marked !== this.room) this.apply(marked);
+          }
+        } else {
+          if (first) this.remember(code);
+          first = false;
+          fullAt = Date.now();
+          if (room.status === 'closed') return this.entry(`Room ${code} was closed.`);
+          this.apply(room);
+        }
       } catch (e) {
         if (e instanceof ApiError && e.status === 404) return this.entry(first ? `No room with the code ${code}.` : `Room ${code} has ended.`);
         if (++failures === 5) this.root.querySelector('.tv-offline')?.removeAttribute('hidden');

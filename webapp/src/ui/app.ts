@@ -6,6 +6,8 @@ import { Director } from './director';
 import { Pad } from './pad';
 import {
   clockHtml,
+  FULL_EVERY_MS,
+  withDone,
   countdownHtml,
   esc,
   fixed,
@@ -42,6 +44,8 @@ export class PhoneApp {
   private generation = 0;
   /** Server clock minus this device's clock. */
   private clockOffset = 0;
+  /** When this device last had the whole room from the server (polls in between only ask whether anything changed). */
+  private fullAt = 0;
   /** Requests sent and not answered yet: the screen already shows them, so polls wait. */
   private pending = 0;
   /** Bumped on every move, so a poll that started before it can't undo it. */
@@ -271,8 +275,17 @@ export class PhoneApp {
       if (generation !== this.generation || !this.room || this.pending) continue;
       const moves = this.moves;
       try {
-        const room = await api.room(this.token, this.room.id);
-        if (generation === this.generation && !this.pending && moves === this.moves) this.apply(room);
+        const version = Date.now() - this.fullAt < FULL_EVERY_MS ? this.room.version : undefined;
+        const room = await api.room(this.token, this.room.id, version);
+        if (generation !== this.generation || this.pending || moves !== this.moves) continue;
+        if ('unchanged' in room) {
+          this.clockOffset = room.now - Date.now();
+          const marked = withDone(this.room, room.done);
+          if (marked !== this.room) this.apply(marked);
+          continue;
+        }
+        this.fullAt = Date.now();
+        this.apply(room);
       } catch (e) {
         if (e instanceof ApiError && (e.status === 403 || e.status === 404)) {
           this.toast('You are no longer in that room');
@@ -419,6 +432,7 @@ export class PhoneApp {
     try {
       const answer = await request();
       this.pending--;
+      this.fullAt = Date.now();
       if (generation === this.generation && !this.pending) this.apply(answer);
       return true;
     } catch (e) {

@@ -1,5 +1,5 @@
 import type { Drawing } from '../engine/drawing';
-import type { Player, RoomSettings, RoomView } from './types';
+import type { Player, RoomSettings, RoomView, Unchanged } from './types';
 
 /**
  * The online server: the same site the game is served from (/api).
@@ -68,7 +68,8 @@ export const api = {
   currentRoom: (token: string) => call<{ room: RoomView | null }>('/api/me/room', token),
   createRoom: (token: string, settings: Partial<RoomSettings>) => call<RoomView>('/api/rooms', token, settings),
   join: (token: string, code: string) => call<RoomView>('/api/rooms/join', token, { code }),
-  room: (token: string, id: string) => call<RoomView>(`/api/rooms/${id}`, token),
+  /** The room; with `version`, just "unchanged" if nothing changed since then. */
+  room: (token: string, id: string, version?: number) => call<RoomView | Unchanged>(`/api/rooms/${id}${version === undefined ? '' : `?v=${version}`}`, token),
   settings: (token: string, id: string, settings: Partial<RoomSettings>) => call<RoomView>(`/api/rooms/${id}/settings`, token, settings),
   start: (token: string, id: string) => call<RoomView>(`/api/rooms/${id}/start`, token, {}),
   draw: (token: string, id: string, round: number, drawing: Drawing) => call<RoomView>(`/api/rooms/${id}/draw`, token, { round, drawing }),
@@ -78,7 +79,9 @@ export const api = {
   end: (token: string, id: string) => call<RoomView>(`/api/rooms/${id}/end`, token, {}),
   leave: (token: string, id: string) => call<{ ok: true }>(`/api/rooms/${id}/leave`, token, {}),
   remove: (token: string, id: string, playerId: string) => call<RoomView>(`/api/rooms/${id}/remove`, token, { playerId }),
-  tv: (code: string) => call<RoomView>(`/api/tv/${code}`),
+  /** The TV's view; with `version` (and the room's id, once known), just "unchanged" if nothing changed since then. */
+  tv: (code: string, version?: number, roomId?: string) =>
+    call<RoomView | Unchanged>(`/api/tv/${code}${version === undefined ? '' : `?v=${version}${roomId ? `&room=${roomId}` : ''}`}`),
   drawing: (id: string) => {
     let p = drawings.get(id);
     if (!p) {

@@ -16,6 +16,7 @@ const request = async (path: string, token?: string, data?: unknown) => {
     body: (await res.json()) as any,
     trips: Number(res.headers.get('x-db-trips')),
     writes: Number(res.headers.get('x-db-writes')),
+    rowsRead: Number(res.headers.get('x-db-rows-read')),
     headers: res.headers,
   };
 };
@@ -87,9 +88,19 @@ const main = async () => {
   assert(JSON.stringify(await call(`/api/rooms/${id}`, b.token)).indexOf(prompts[0]) < 0, 'nobody sees another player’s prompt');
 
   assert((await request(`/api/rooms/${id}/draw`, a.token, { round: 0, drawing: { v: 1, s: [] } })).status === 400, 'an empty drawing is refused');
+  // Polls ask "anything new?" with the version they have; nothing new is answered from a row or two.
+  const before: RoomView = await call(`/api/rooms/${id}`, b.token);
+  const quiet = await request(`/api/rooms/${id}?v=${before.version}`, b.token);
+  assert(quiet.body.unchanged === true && quiet.trips === 1 && quiet.rowsRead <= 8, `a poll with nothing new says "unchanged", reading ${quiet.rowsRead} rows`);
   const draw = await request(`/api/rooms/${id}/draw`, a.token, { round: 0, drawing: doodle(0) });
   assert(draw.status === 200 && draw.body.game.you.drew && draw.body.members[0].done, 'a drawing is handed in');
   assert(draw.trips === 2, 'handing in a drawing is two database round trips');
+  const marks = await request(`/api/rooms/${id}?v=${before.version}`, b.token);
+  assert(marks.body.unchanged === true && marks.body.done.join() === '0', 'a drawing handed in shows as a ✓ without reading the whole room');
+  const tvMarks = await request(`/api/tv/${code}?v=${before.version}&room=${id}`);
+  assert(tvMarks.body.unchanged === true && tvMarks.body.done.join() === '0' && tvMarks.rowsRead <= 8, `the TV gets the ✓ marks too, reading ${tvMarks.rowsRead} rows`);
+  const whole = await request(`/api/rooms/${id}`, b.token);
+  assert(whole.rowsRead <= 100, `reading the whole room takes ${whole.rowsRead} rows`);
   assert((await request(`/api/rooms/${id}`, a.token)).trips === 1, 'a poll is one database round trip');
   const quick = await request(`/api/rooms/${id}`, a.token);
   assert(quick.writes === 0, 'a poll right after another writes nothing (last seen is only written every few seconds)');
@@ -99,7 +110,9 @@ const main = async () => {
   await call(`/api/rooms/${id}/draw`, b.token, { round: 0, drawing: doodle(1) });
   // The last two drawings arrive together: the game moves on exactly once.
   await Promise.all([call(`/api/rooms/${id}/draw`, c.token, { round: 0, drawing: doodle(2) }), call(`/api/rooms/${id}/draw`, d.token, { round: 0, drawing: doodle(3) })]);
-  room = await call(`/api/rooms/${id}`, a.token);
+  const moved = await request(`/api/rooms/${id}?v=${before.version}`, a.token);
+  assert(!moved.body.unchanged && moved.body.version > before.version, 'when the game moves on, a poll gets the whole room');
+  room = moved.body;
   assert(room.game!.phase === 'fib' && room.game!.step === 0 && room.game!.steps === 4, 'once everyone has drawn, the first drawing is shown');
   assert(room.game!.endsAt - room.game!.phaseAt === READY_MS + TIMES.normal.fib * 1000, 'the first drawing starts with a short countdown, added to the time for fake titles');
 
